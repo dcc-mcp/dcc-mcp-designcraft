@@ -1,6 +1,7 @@
 import copy
 import io
 import json
+import os
 import sys
 import tarfile
 import types
@@ -84,12 +85,15 @@ def test_runtime_provenance_rejects_correct_tag_but_different_executable():
         case.validate_runtime_provenance(receipt, "a" * 64)
 
 
-def test_native_phase_retains_raw_error_before_assertion_and_separate_cleanup(tmp_path, monkeypatch):
+@pytest.mark.parametrize("diagnostic_fails", [False, True])
+def test_native_phase_retains_raw_error_before_assertion_and_separate_cleanup(tmp_path, monkeypatch, diagnostic_fails):
     native_error = {"isError": True, "content": [{"type": "text", "text": "native failed"}]}
+    tool = "save_document" if diagnostic_fails else "new_document"
 
     class Server:
         def __init__(self, **kwargs):
             self.native = types.SimpleNamespace(server_info={"name": "designcraft"}, state="ready")
+            self.native.workspace = types.SimpleNamespace(private=tmp_path / "owned" / ".native-child")
             self.input_receipts = []
             self.instance_id = "synthetic-test-instance"
 
@@ -115,23 +119,30 @@ def test_native_phase_retains_raw_error_before_assertion_and_separate_cleanup(tm
             if name == "load_skill":
                 return {"loaded": True}
             if name == "native_tools":
-                return {"tools": [{"name": "new_document"}]}
+                return {"tools": [{"name": tool}]}
             raise RuntimeError(native_error)
 
     module = types.ModuleType("dcc_mcp_designcraft")
     module.DesignCraftMcpServer = Server
     monkeypatch.setitem(sys.modules, "dcc_mcp_designcraft", module)
     monkeypatch.setattr(case, "McpClient", Client)
+    if diagnostic_fails:
+
+        def failed_diagnostic(*_args):
+            raise ValueError("diagnostic source unavailable")
+
+        monkeypatch.setattr(case, "preserve_unadmitted_output", failed_diagnostic)
     report = {"checks": [], "phases": []}
     with pytest.raises(RuntimeError) as error:
-        case.phase(
-            types.SimpleNamespace(designcraft_cli="unused"), tmp_path / "owned", {}, [("new_document", {})], report
-        )
+        case.phase(types.SimpleNamespace(designcraft_cli="unused"), tmp_path / "owned", {}, [(tool, {})], report)
     assert error.value.args[0] == native_error
     phase = report["phases"][0]
     assert phase["steps"][0]["error"]["mcp_response"] == native_error
     assert phase["cleanup_error"]["message"] == "cleanup failed too"
     assert not phase["passed"]
+    if diagnostic_fails:
+        assert phase["diagnostic_error"]["message"] == "diagnostic source unavailable"
+        assert "unadmitted_diagnostic" not in phase
 
 
 def test_tar_extraction_copies_only_one_regular_cli_without_executing(tmp_path):
@@ -148,6 +159,64 @@ def test_tar_extraction_copies_only_one_regular_cli_without_executing(tmp_path):
     cli, member = fetch.extract_cli(archive, output, "designcraft")
     assert cli.read_bytes() == b"ELF" and member == "official/bin/designcraft-cli"
     assert [path.name for path in output.iterdir()] == ["designcraft-cli"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="diagnostic no-follow copying requires POSIX")
+def test_failed_owned_blob_is_opaque_diagnostic_not_a_successful_project(tmp_path):
+    private = tmp_path / ".owned-native"
+    private.mkdir()
+    original = b"raw native output rejected by admission"
+    (private / "handoff.designcraft").write_bytes(original)
+    receipt = case.preserve_unadmitted_output(
+        tmp_path, private, {"tool": "save_document", "arguments": {"path": "handoff.designcraft"}}
+    )
+    assert receipt["unadmitted"] and not receipt["format_verified"] and not receipt["native_publication_succeeded"]
+    assert receipt["path"].endswith(".bin") and receipt["sha256"] == oracle.digest(original)
+    assert (tmp_path / receipt["path"]).read_bytes() == original
+    assert not (tmp_path / "handoff.designcraft").exists()
+    assert (private / "handoff.designcraft").read_bytes() == original
+
+
+@pytest.mark.skipif(os.name != "posix", reason="diagnostic no-follow copying requires POSIX")
+@pytest.mark.parametrize("failure", ["symlink", "oversize", "missing"])
+def test_diagnostic_source_refuses_unowned_or_unbounded_inputs(tmp_path, monkeypatch, failure):
+    private = tmp_path / ".owned-native"
+    private.mkdir()
+    source = private / "handoff.designcraft"
+    if failure == "symlink":
+        outside = tmp_path / "outside"
+        outside.write_bytes(b"not diagnostic input")
+        source.symlink_to(outside)
+    elif failure == "oversize":
+        source.write_bytes(b"12345")
+        monkeypatch.setattr(case, "MAX_DIAGNOSTIC_BYTES", 4)
+    with pytest.raises((ValueError, OSError)):
+        case.preserve_unadmitted_output(
+            tmp_path, private, {"tool": "save_document", "arguments": {"path": "handoff.designcraft"}}
+        )
+    assert not (tmp_path / "diagnostics").exists()
+
+
+def test_diagnostic_copy_never_sweeps_inputs_or_accepts_path_traversal(tmp_path):
+    assert case.preserve_unadmitted_output(tmp_path, None, {"tool": "new_document", "arguments": {}}) is None
+    assert (
+        case.preserve_unadmitted_output(tmp_path, None, {"tool": "save_document", "arguments": {}, "passed": True})
+        is None
+    )
+    with pytest.raises(ValueError, match="basename"):
+        case.preserve_unadmitted_output(
+            tmp_path, None, {"tool": "save_document", "arguments": {"path": "../unowned.designcraft"}}
+        )
+    assert (
+        case.preserve_unadmitted_output(
+            tmp_path, None, {"tool": "export_png", "arguments": {"path": "original.png"}}, {"original.png"}
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="extension"):
+        case.preserve_unadmitted_output(
+            tmp_path, None, {"tool": "save_document", "arguments": {"path": "original.png"}}
+        )
 
 
 def test_png_oracle_uses_complete_frame_and_fixed_error_ceiling(tmp_path):

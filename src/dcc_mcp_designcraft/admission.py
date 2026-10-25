@@ -129,11 +129,61 @@ def _json(data):
         raise ValueError("DesignCraft admission: malformed JSON") from exc
 
 
-def _resources(value, depth=0):
+def _item_path(value):
+    """The exact v2 Item.path is geometry, never a file or arbitrary JSON."""
+    _require(isinstance(value, dict) and set(value) == {"subpaths"}, "invalid Item.path geometry object")
+    subpaths = value["subpaths"]
+    _require(isinstance(subpaths, list) and len(subpaths) <= 8, "Item.path subpath bound")
+    count = 0
+    for subpath in subpaths:
+        _require(
+            isinstance(subpath, dict)
+            and set(subpath) <= {"anchors", "closed"}
+            and isinstance(subpath.get("anchors"), list)
+            and type(subpath.get("closed", False)) is bool,
+            "invalid Item.path subpath",
+        )
+        count += len(subpath["anchors"])
+        _require(count <= 1024, "Item.path anchor bound")
+        for anchor in subpath["anchors"]:
+            _require(
+                isinstance(anchor, dict)
+                and "p" in anchor
+                and set(anchor) <= {"p", "in", "out", "kind"}
+                and isinstance(anchor.get("kind", "Corner"), str)
+                and anchor.get("kind", "Corner") in {"Corner", "Smooth"},
+                "invalid Item.path anchor",
+            )
+            for key in ("p", "in", "out"):
+                if key not in anchor:
+                    continue
+                point = anchor[key]
+                _require(isinstance(point, list) and len(point) == 2, "Item.path v2 point pair required")
+                for coordinate in point:
+                    _require(
+                        not isinstance(coordinate, bool)
+                        and isinstance(coordinate, (int, float))
+                        and abs(coordinate) <= 4096
+                        and math.isfinite(coordinate),
+                        "Item.path coordinate outside finite geometry bound",
+                    )
+
+
+def _resources(value, depth=0, location=()):
     _require(depth <= 64, "JSON nesting exceeds 64")
     if isinstance(value, dict):
         for key, child in value.items():
             folded = key.casefold().replace("_", "").replace("-", "")
+            if (
+                key == "path"
+                and len(location) == 4
+                and location[0] in {"spreads", "parents"}
+                and isinstance(location[1], int)
+                and location[2] == "items"
+                and isinstance(location[3], int)
+            ):
+                _item_path(child)
+                continue
             # These are external resources/actions, not ordinary typography names.
             if folded in {
                 "link",
@@ -153,11 +203,11 @@ def _resources(value, depth=0):
                 "pdflayers",
             }:
                 _require(child in (None, "", [], {}), "external/unsupported document resource: " + key)
-            _resources(child, depth + 1)
+            _resources(child, depth + 1, location + (key,))
     elif isinstance(value, list):
         _require(len(value) <= 10000, "JSON array exceeds 10000")
-        for child in value:
-            _resources(child, depth + 1)
+        for index, child in enumerate(value):
+            _resources(child, depth + 1, location + (index,))
     elif isinstance(value, float):
         _require(math.isfinite(value), "nonfinite document geometry")
 

@@ -190,6 +190,48 @@ def test_native_external_resources_are_refused_before_official_open(tmp_path, re
         validate_document_input(package(tmp_path, value))
 
 
+def rectangle_geometry():
+    return {
+        "subpaths": [{"closed": True, "anchors": [{"p": point} for point in ([0, 0], [320, 0], [320, 200], [0, 200])]}]
+    }
+
+
+def test_v2_item_path_is_admitted_as_scoped_finite_geometry_not_a_file(tmp_path):
+    value = document()
+    value["spreads"][0]["items"] = [{"path": rectangle_geometry()}]
+    assert validate_document_input(package(tmp_path, value))["spreads"][0]["items"][0]["path"] == rectangle_geometry()
+    value["parents"] = [{"items": [{"path": rectangle_geometry()}]}]
+    assert validate_document_input(package(tmp_path, value))["parents"][0]["items"][0]["path"] == rectangle_geometry()
+
+
+@pytest.mark.parametrize(
+    "path_value",
+    [
+        "/outside/image.png",
+        {"path": "/outside"},
+        {"subpaths": [{"anchors": [{"p": [True, 0]}]}]},
+        {"subpaths": [{"anchors": [{"p": [5000, 0]}]}]},
+        {"subpaths": [{"anchors": [{"p": [0, 0], "filePath": "/outside"}]}]},
+        {"subpaths": [{"anchors": [{"p": [0, 0], "kind": "file"}]}]},
+        {"subpaths": [{"anchors": [{"p": [0, 0]}] * 1025}]},
+        {"subpaths": [{"anchors": [], "closed": "yes"}]},
+        {"subpaths": [{"anchors": [{"p": {"x": 0, "y": 0}}]}]},
+    ],
+)
+def test_item_path_cannot_hide_external_or_unbounded_json(tmp_path, path_value):
+    value = document()
+    value["spreads"][0]["items"] = [{"path": path_value}]
+    with pytest.raises(ValueError, match="Item.path"):
+        validate_document_input(package(tmp_path, value))
+
+
+def test_geometry_shaped_path_is_not_globally_allowed_in_resources(tmp_path):
+    value = document()
+    value["assets"]["4"]["path"] = rectangle_geometry()
+    with pytest.raises(ValueError, match="external/unsupported"):
+        validate_document_input(package(tmp_path, value))
+
+
 @pytest.mark.parametrize(
     "extra",
     [

@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import socket
+import stat
 import sys
 import tempfile
 from importlib.metadata import version
@@ -32,6 +33,7 @@ SOURCE_COMMIT = "dcce40fb8731213c1f8e31cdd23444995afc62ce"
 SOURCE_TAG = "v0.13.0"
 PDF_CLI_SHA256 = "2283260fc06a2cadc32c2836fcdd29ed2996418ab3c03291e01a3d20328d157e"
 ROOT = Path(__file__).resolve().parents[1]
+MAX_DIAGNOSTIC_BYTES = 16 * 1024 * 1024
 
 
 def sha(path):
@@ -52,6 +54,91 @@ def exception_receipt(exc):
     if exc.args and isinstance(exc.args[0], dict):
         receipt["mcp_response"] = exc.args[0]
     return receipt
+
+
+def preserve_unadmitted_output(workspace, private, attempt, staged_names=()):
+    """Quarantine one failed owned output as opaque bytes, never publication.
+
+    Hidden native workspaces are excluded by the artifact uploader. Preserve
+    only the explicit failed output, not staged inputs or registry contents.
+    This is diagnostic evidence and grants no production admission capability.
+    """
+    if attempt.get("passed"):
+        return None
+    tool, arguments = attempt["tool"], attempt["arguments"]
+    if tool in {"save_document", "export_png"}:
+        filename = arguments.get("path")
+        extension = ".designcraft" if tool == "save_document" else ".png"
+    elif tool == "execute" and arguments.get("command") == "file.exportPdf":
+        filename = arguments.get("params", {}).get("path")
+        extension = ".pdf"
+    else:
+        return None
+    require(
+        isinstance(filename, str)
+        and filename not in {"", ".", ".."}
+        and Path(filename).name == filename
+        and "/" not in filename
+        and "\\" not in filename,
+        "diagnostic output must be the explicit logical basename",
+    )
+    require(Path(filename).suffix.lower() == extension, "diagnostic output extension differs from the attempted tool")
+    if filename in staged_names:
+        return None
+    require(os.name == "posix" and hasattr(os, "O_NOFOLLOW"), "diagnostic copy requires POSIX no-follow support")
+    workspace, private = Path(workspace).resolve(strict=True), Path(private)
+    require(
+        not private.is_symlink() and private.resolve(strict=True).parent == workspace,
+        "diagnostic input must remain in the owned private child",
+    )
+    private_fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    source_fd = None
+    try:
+        source_fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=private_fd)
+        before = os.fstat(source_fd)
+        require(
+            stat.S_ISREG(before.st_mode) and before.st_size <= MAX_DIAGNOSTIC_BYTES,
+            "diagnostic blob must be a regular file of at most16MiB",
+        )
+        diagnostic = workspace / "diagnostics"
+        diagnostic.mkdir(mode=0o700, exist_ok=False)
+        digest, count = hashlib.sha256(), 0
+        diagnostic_fd = os.open(diagnostic, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            descriptor = os.open(
+                "unadmitted-output.bin",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=diagnostic_fd,
+            )
+            with os.fdopen(descriptor, "wb") as target:
+                while block := os.read(source_fd, 1024 * 1024):
+                    count += len(block)
+                    require(count <= MAX_DIAGNOSTIC_BYTES, "diagnostic blob grew beyond16MiB")
+                    target.write(block)
+                    digest.update(block)
+                target.flush()
+                os.fsync(target.fileno())
+        finally:
+            os.close(diagnostic_fd)
+        after = os.fstat(source_fd)
+        require(
+            before.st_size == after.st_size == count and before.st_mtime_ns == after.st_mtime_ns,
+            "diagnostic source changed while read; it remains unadmitted",
+        )
+        return {
+            "path": "diagnostics/unadmitted-output.bin",
+            "original_logical_name": filename,
+            "bytes": count,
+            "sha256": digest.hexdigest(),
+            "unadmitted": True,
+            "format_verified": False,
+            "native_publication_succeeded": False,
+        }
+    finally:
+        if source_fd is not None:
+            os.close(source_fd)
+        os.close(private_fd)
 
 
 def native_json(result):
@@ -226,6 +313,18 @@ def phase(args, workspace, inputs, steps, report):
             phase_receipt["passed"] = True
         except BaseException as exc:
             phase_receipt["error"] = exception_receipt(exc)
+            if completed and completed[-1]["tool"] in {"save_document", "export_png", "execute"}:
+                try:
+                    diagnostic = preserve_unadmitted_output(
+                        workspace,
+                        server.native.workspace.private,
+                        completed[-1],
+                        {Path(receipt["path"]).name for receipt in server.input_receipts},
+                    )
+                    if diagnostic is not None:
+                        phase_receipt["unadmitted_diagnostic"] = diagnostic
+                except BaseException as diagnostic_error:
+                    phase_receipt["diagnostic_error"] = exception_receipt(diagnostic_error)
             raise
         finally:
             primary_failure = sys.exc_info()[0] is not None
