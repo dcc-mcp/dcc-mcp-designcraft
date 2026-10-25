@@ -121,6 +121,21 @@ def test_native_page_and_item_complexity_are_bounded(tmp_path):
         validate_document_input(package(tmp_path, value))
 
 
+@pytest.mark.parametrize(
+    "dimension,value",
+    [("width", 4000), ("height", 4000), ("width", 321), ("height", 201), ("width", False), ("height", 0)],
+)
+def test_actual_page_dimensions_cannot_bypass_settings_export_budget(tmp_path, dimension, value):
+    # The original counterexample claimed settings320x200 while the actual
+    # serde Page independently held width4000. The same native ZIP capability
+    # and image remain unchanged; admission must refuse before official open.
+    value_document = document()
+    value_document["spreads"][0]["pages"][0][dimension] = value
+    with pytest.raises(ValueError, match="actual native page geometry"):
+        validate_document_input(package(tmp_path, value_document))
+    assert validate_document_input(package(tmp_path))["spreads"][0]["pages"][0] == {"width": 320, "height": 200}
+
+
 def test_legacy_json_and_duplicate_zip_members_are_refused(tmp_path):
     target = tmp_path / "input.designcraft"
     target.write_text(json.dumps(document()))

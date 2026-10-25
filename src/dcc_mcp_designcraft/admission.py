@@ -159,6 +159,21 @@ def _profile(document):
         isinstance(body, dict) and isinstance(body.get("pages"), list) and len(body["pages"]) == 1,
         "single native page required",
     )
+    page = body["pages"][0]
+    _require(isinstance(page, dict), "native page object required")
+    # Page geometry is independent from DocSettings in the official model.
+    # The first slice keeps them identical so the post-open export budget
+    # derived from the admitted settings also bounds the actual rendered page.
+    for key, setting in (("width", "pageWidth"), ("height", "pageHeight")):
+        value = page.get(key)
+        _require(
+            not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and math.isfinite(value)
+            and 1 <= value <= 2000
+            and value == settings[setting],
+            "actual native page geometry must match admitted settings within 2000 points",
+        )
     for spread in spreads + parents:
         _require(
             isinstance(spread, dict)
