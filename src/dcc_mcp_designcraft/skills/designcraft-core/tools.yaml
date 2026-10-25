@@ -1,0 +1,51 @@
+tools:
+  - name: native_tools
+    description: Discover actual official MCP schemas and mark the reviewed execution subset.
+    input_schema: {type: object, properties: {}, additionalProperties: false}
+    output_schema: {type: object}
+    execution: sync
+    affinity: any
+    enforce_thread_affinity: true
+    read_only: true
+    destructive: false
+    idempotent: true
+    annotations: {read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false}
+    timeout_hint_secs: 60
+    source_file: scripts/native_tools.py
+  - name: native_describe
+    description: Describe one actual native schema without granting its execution.
+    input_schema:
+      type: object
+      properties:
+        name: {type: string, minLength: 1}
+      required: [name]
+      additionalProperties: false
+    output_schema: {type: object}
+    execution: sync
+    affinity: any
+    enforce_thread_affinity: true
+    read_only: true
+    destructive: false
+    idempotent: true
+    annotations: {read_only_hint: true, destructive_hint: false, idempotent_hint: true, open_world_hint: false}
+    timeout_hint_secs: 60
+    source_file: scripts/native_describe.py
+  - name: native_call
+    description: Execute one reviewed DesignCraft operation after live schema validation. May edit the owned document or publish a new native/PNG/PDF artifact; unknown outcomes revoke session reuse and are never replayed.
+    input_schema:
+      type: object
+      properties:
+        name: {type: string, minLength: 1}
+        arguments: {type: object}
+      required: [name]
+      additionalProperties: false
+    output_schema: {type: object}
+    execution: sync
+    affinity: any
+    enforce_thread_affinity: true
+    read_only: false
+    destructive: true
+    idempotent: false
+    annotations: {read_only_hint: false, destructive_hint: true, idempotent_hint: false, open_world_hint: false}
+    timeout_hint_secs: 120
+    source_file: scripts/native_call.py
