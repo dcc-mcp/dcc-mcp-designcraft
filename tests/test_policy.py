@@ -54,6 +54,20 @@ def test_place_image_preserves_exact_bytes_without_saved_source_link(session):
     assert len(json.dumps(arguments).encode()) < 1024 * 1024
 
 
+def test_exact_qualified_showcase_metadata_is_retained_in_official_base64_embed(session):
+    from pathlib import Path
+
+    original = (Path(__file__).parent / "fixtures/vectorcraft-badge-rgb.png").read_bytes()
+    session.workspace.path("qualified.png").write_bytes(original)
+    session._staged.add("qualified.png")
+    arguments, output = session._prepare(
+        "place_image", {"path": "qualified.png", "spread": 0, "x": 0, "y": 0, "width": 320}
+    )
+    assert output is None and "path" not in arguments
+    assert base64.b64decode(arguments["base64"], validate=True) == original
+    assert len(json.dumps(arguments).encode()) < 1024 * 1024
+
+
 def test_embed_budget_is_rejected_before_a_native_call(session, monkeypatch):
     source = session.workspace.path("original.png")
     source.write_bytes(b"x" * (512 * 1024 + 1))

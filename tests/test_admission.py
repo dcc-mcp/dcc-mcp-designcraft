@@ -1,7 +1,9 @@
+import hashlib
 import json
 import struct
 import zipfile
 import zlib
+from pathlib import Path
 
 import pytest
 
@@ -46,6 +48,107 @@ def package(tmp_path, value=None, *, meta=None, extra=None):
 def test_png_and_self_contained_native_document_are_admitted_without_a_host(tmp_path):
     assert validate_png_bytes(png()) == (2, 2)
     assert validate_document_input(package(tmp_path))["assets"]["4"]["mime"] == "image/png"
+
+
+def insert_png_chunk(data, kind, payload, *, before_idat=True):
+    offset = 8
+    while offset < len(data):
+        length, name = struct.unpack(">I4s", data[offset : offset + 8])
+        if name == (b"IDAT" if before_idat else b"IEND"):
+            chunk = struct.pack(">I", len(payload)) + kind + payload
+            chunk += struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+            return data[:offset] + chunk + data[offset:]
+        offset += length + 12
+    raise AssertionError("fixture PNG lacks insertion point")
+
+
+def test_exact_qualified_showcase_png_with_text_metadata_is_admitted_unchanged(tmp_path):
+    source = Path(__file__).parent / "fixtures/vectorcraft-badge-rgb.png"
+    original = source.read_bytes()
+    expected_sha = "a3c7da85594ac1b08d0b2b7a94fa882e1c69a18e58d2d59cd8d332441dab2d25"
+    assert hashlib.sha256(original).hexdigest() == expected_sha
+    validate_png_input(source, maximum=MAX_EMBED_PNG)
+    assert validate_png_bytes(original) == (320, 200)
+    value = document()
+    value["assets"]["4"]["pixels"] = [320, 200]
+    target = tmp_path / "original.designcraft"
+    with zipfile.ZipFile(target, "w") as archive:
+        archive.writestr("mimetype", b"application/vnd.designcraft+zip")
+        archive.writestr("meta.json", json.dumps({"format": "designcraft", "version": 2}))
+        archive.writestr("document.json", json.dumps(value))
+        archive.writestr("assets/4.png", original)
+    assert validate_document_input(target)["assets"]["4"]["pixels"] == [320, 200]
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == expected_sha
+
+
+@pytest.mark.parametrize("before_idat", [True, False])
+def test_bounded_uncompressed_text_can_precede_or_follow_image_data(before_idat):
+    data = insert_png_chunk(png(), b"tEXt", b"Title\0Original scene\nsecond line", before_idat=before_idat)
+    assert validate_png_bytes(data) == (2, 2)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"missing separator",
+        b"\0value",
+        b"a" * 80 + b"\0value",
+        b" Leading\0value",
+        b"Trailing \0value",
+        b"Two  spaces\0value",
+        b"Bad\x7f\0value",
+        b"Key\0embedded\0nul",
+        b"Key\0" + b"a" * 4096,
+    ],
+)
+def test_text_keyword_value_and_chunk_bounds_are_validated(payload):
+    with pytest.raises(ValueError, match="tEXt"):
+        validate_png_bytes(insert_png_chunk(png(), b"tEXt", payload))
+
+
+def test_text_aggregate_chunk_count_and_crc_bounds():
+    data = png()
+    for _ in range(5):
+        data = insert_png_chunk(data, b"tEXt", b"Key\0" + b"a" * 3996)
+    with pytest.raises(ValueError, match="aggregate"):
+        validate_png_bytes(data)
+    data = png()
+    for _ in range(17):
+        data = insert_png_chunk(data, b"tEXt", b"Key\0value")
+    with pytest.raises(ValueError, match="aggregate"):
+        validate_png_bytes(data)
+    data = insert_png_chunk(png(), b"tEXt", b"Key\0value")
+    where = data.index(b"Key\0value")
+    data = data[:where] + b"X" + data[where + 1 :]
+    with pytest.raises(ValueError, match="CRC"):
+        validate_png_bytes(data)
+
+
+def test_text_cannot_interrupt_idat_stream():
+    data = png()
+    offset = data.index(b"IDAT") - 4
+    length = struct.unpack(">I", data[offset : offset + 4])[0]
+    payload = data[offset + 8 : offset + 8 + length]
+    first, second = payload[: len(payload) // 2], payload[len(payload) // 2 :]
+
+    def chunk(kind, value):
+        return struct.pack(">I", len(value)) + kind + value + struct.pack(">I", zlib.crc32(kind + value) & 0xFFFFFFFF)
+
+    malformed = (
+        data[:offset]
+        + chunk(b"IDAT", first)
+        + chunk(b"tEXt", b"Title\0scene")
+        + chunk(b"IDAT", second)
+        + data[offset + length + 12 :]
+    )
+    with pytest.raises(ValueError, match="consecutive"):
+        validate_png_bytes(malformed)
+
+
+@pytest.mark.parametrize("kind", [b"zTXt", b"iTXt", b"iCCP", b"eXIf"])
+def test_compressed_or_unreviewed_metadata_remains_rejected(kind):
+    with pytest.raises(ValueError, match="outside profile"):
+        validate_png_bytes(insert_png_chunk(png(), kind, b"not admitted"))
 
 
 @pytest.mark.parametrize("change", ["crc", "trailing", "too-wide", "inflated", "second-stream"])

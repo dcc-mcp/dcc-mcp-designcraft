@@ -17,6 +17,9 @@ from pathlib import Path, PurePosixPath
 
 MAX_PNG = 8 * 1024 * 1024
 MAX_EMBED_PNG = 512 * 1024  # Base64 plus geometry fits the SDK's 1 MiB budget.
+MAX_PNG_TEXT_CHUNK = 4096
+MAX_PNG_TEXT_TOTAL = 16 * 1024
+MAX_PNG_TEXT_CHUNKS = 16
 MAX_ENTRY = 16 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
 MAX_JSON = 4 * 1024 * 1024
@@ -31,6 +34,7 @@ def _require(condition, message):
 def validate_png_bytes(data: bytes) -> tuple[int, int]:
     _require(len(data) <= MAX_PNG and data[:8] == b"\x89PNG\r\n\x1a\n", "PNG signature/size")
     offset, header, kinds, compressed = 8, None, [], bytearray()
+    idat_seen, idat_ended, text_bytes, text_chunks = False, False, 0, 0
     while offset < len(data):
         _require(offset + 12 <= len(data), "truncated PNG chunk")
         length, kind = struct.unpack(">I4s", data[offset : offset + 8])
@@ -39,7 +43,7 @@ def validate_png_bytes(data: bytes) -> tuple[int, int]:
         payload = data[offset + 8 : end - 4]
         _require(zlib.crc32(kind + payload) & 0xFFFFFFFF == struct.unpack(">I", data[end - 4 : end])[0], "PNG CRC")
         _require(
-            kind in {b"IHDR", b"IDAT", b"IEND", b"sRGB", b"pHYs", b"gAMA", b"cHRM"},
+            kind in {b"IHDR", b"IDAT", b"IEND", b"sRGB", b"pHYs", b"gAMA", b"cHRM", b"tEXt"},
             "PNG metadata/capability outside profile",
         )
         _require(bool(kinds) or kind == b"IHDR", "PNG must begin with IHDR")
@@ -47,10 +51,36 @@ def validate_png_bytes(data: bytes) -> tuple[int, int]:
             _require(header is None and length == 13, "duplicate/invalid IHDR")
             header = struct.unpack(">IIBBBBB", payload)
         elif kind == b"IDAT":
-            _require(
-                not kinds or kinds[-1] in {b"IDAT", b"IHDR", b"sRGB", b"pHYs", b"gAMA", b"cHRM"}, "invalid IDAT order"
-            )
+            _require(not idat_ended, "invalid IDAT order: image data chunks must be consecutive")
+            idat_seen = True
             compressed.extend(payload)
+        elif kind == b"tEXt":
+            text_chunks += 1
+            text_bytes += length
+            _require(
+                length <= MAX_PNG_TEXT_CHUNK
+                and text_bytes <= MAX_PNG_TEXT_TOTAL
+                and text_chunks <= MAX_PNG_TEXT_CHUNKS,
+                "PNG tEXt metadata exceeds its chunk/aggregate bound",
+            )
+            keyword, separator, text = payload.partition(b"\0")
+            _require(
+                separator == b"\0"
+                and 1 <= len(keyword) <= 79
+                and not keyword.startswith(b" ")
+                and not keyword.endswith(b" ")
+                and b"  " not in keyword
+                and all(32 <= byte <= 126 or 161 <= byte <= 255 for byte in keyword),
+                "PNG tEXt keyword is invalid",
+            )
+            _require(
+                all(byte in {9, 10} or 32 <= byte <= 126 or 161 <= byte <= 255 for byte in text),
+                "PNG tEXt value must be bounded uncompressed Latin-1 text",
+            )
+        if kind != b"IDAT" and idat_seen:
+            idat_ended = True
+        if kind in {b"sRGB", b"pHYs", b"gAMA", b"cHRM"}:
+            _require(not idat_seen, "PNG color/physical metadata must precede IDAT")
         kinds.append(kind)
         offset = end
         if kind == b"IEND":
