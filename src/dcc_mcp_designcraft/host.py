@@ -10,10 +10,21 @@ import sys
 from pathlib import Path
 
 
+def _manifest_flags() -> int | None:
+    """Descriptor flags that reject a final symlink and cannot block on a FIFO."""
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    nonblock = getattr(os, "O_NONBLOCK", None)
+    if nofollow is None or nonblock is None:
+        return None
+    return os.O_RDONLY | nofollow | nonblock
+
+
 def _read_manifest(path: Path) -> dict:
-    # Read the descriptor we validate. A swapped FIFO cannot block this lookup
-    # on POSIX; final symlinks are refused where O_NOFOLLOW is available.
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    # Skip discovery entirely on platforms that cannot provide both guarantees:
+    # a best-effort open without them would reintroduce symlink/FIFO exposure.
+    flags = _manifest_flags()
+    if flags is None:
+        raise ValueError("Launcher manifest discovery requires O_NOFOLLOW and O_NONBLOCK")
     descriptor = os.open(path, flags)
     try:
         metadata = os.fstat(descriptor)

@@ -84,11 +84,21 @@ class NativeSession:
             filename = logical_name(name if name is not None else Path(source).name)
             if Path(filename).suffix.lower() not in {".png", ".designcraft"}:
                 raise ValueError("only PNG or admitted .designcraft input is reviewed")
+            staged_path = self.workspace.path(filename)
             receipt = self.workspace.stage(Path(source), filename)
-            if Path(filename).suffix.lower() == ".png":
-                validate_png_input(self.workspace.path(filename), maximum=MAX_EMBED_PNG)
-            else:
-                self._validate(self.workspace.path(filename))
+            try:
+                if Path(filename).suffix.lower() == ".png":
+                    validate_png_input(staged_path, maximum=MAX_EMBED_PNG)
+                else:
+                    self._validate(staged_path)
+            except BaseException:
+                # Validation happens after the create-new copy. A rejected
+                # artifact must release the private staging name so a corrected
+                # same-name file can be staged later in this session. A stage
+                # failure (including a name collision) leaves existing files
+                # untouched because it happens before this try block.
+                self.workspace.discard(filename)
+                raise
             self._staged.add(filename)
             return receipt
 

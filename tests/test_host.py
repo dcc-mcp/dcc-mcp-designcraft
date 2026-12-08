@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from dcc_mcp_designcraft.host import _read_manifest, resolve_cli
+from dcc_mcp_designcraft.host import _manifest_flags, _read_manifest, resolve_cli
 
 
 def executable(path):
@@ -29,6 +29,7 @@ def test_constructor_precedes_environment_and_path(monkeypatch, tmp_path):
     assert resolve_cli(selected) == (selected, "constructor")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="launcher descriptor reads require POSIX O_NOFOLLOW/O_NONBLOCK")
 def test_launcher_reads_real_bounded_apps_manifest(monkeypatch, tmp_path):
     launcher = tmp_path / "launcher"
     launcher.mkdir()
@@ -59,7 +60,30 @@ def test_large_launcher_manifest_is_not_read(monkeypatch, tmp_path):
     assert resolve_cli()[0] is None
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX nonblocking/no-follow descriptor probe")
+@pytest.mark.skipif(_manifest_flags() is not None, reason="exercises platforms lacking descriptor capabilities")
+def test_manifest_discovery_is_skipped_when_descriptor_capabilities_are_missing(monkeypatch, tmp_path):
+    launcher = tmp_path / "launcher"
+    launcher.mkdir()
+    gui = tmp_path / "installed" / "designcraft.exe"
+    executable(gui)
+    executable(gui.parent / ("designcraft-cli.exe" if os.name == "nt" else "designcraft-cli"))
+    (launcher / "installed.json").write_text(json.dumps({"apps": {"designcraft": {"path": str(gui)}}}))
+    monkeypatch.delenv("DESIGNCRAFT_CLI", raising=False)
+    monkeypatch.setattr("shutil.which", lambda _: None)
+    monkeypatch.setattr("dcc_mcp_designcraft.host._launcher_directories", lambda: [launcher])
+    opened = []
+    descriptor = os.open
+
+    def guarded(path, *args, **kwargs):
+        opened.append(path)
+        return descriptor(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", guarded)
+    assert resolve_cli()[0] is None
+    assert not any(str(path).endswith("installed.json") for path in opened)
+
+
+@pytest.mark.skipif(_manifest_flags() is None, reason="POSIX nonblocking/no-follow descriptor probe")
 def test_fifo_and_final_symlink_launcher_hints_are_refused_without_blocking(tmp_path):
     fifo = tmp_path / "installed.json"
     os.mkfifo(fifo)

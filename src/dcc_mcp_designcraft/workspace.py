@@ -55,6 +55,19 @@ class Workspace:
         finally:
             os.close(source_fd)
 
+    def discard(self, name: str) -> None:
+        """Remove a rejected private staging copy; never touch published output."""
+        require_publication_support()
+        name = logical_name(name)
+        private_fd = os.open(self.private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                os.unlink(name, dir_fd=private_fd)
+            except FileNotFoundError:
+                pass
+        finally:
+            os.close(private_fd)
+
     def publish(self, name: str) -> dict:
         require_publication_support()
         name = logical_name(name)

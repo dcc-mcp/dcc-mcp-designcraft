@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -39,6 +40,31 @@ def test_unreviewed_operations_never_submit_native_request(session, monkeypatch,
     monkeypatch.setattr(session.session, "call", lambda *_: pytest.fail("must not submit native request"))
     with pytest.raises((ValueError, FileNotFoundError)):
         session.call(name, args)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="staging uses POSIX no-follow descriptor operations")
+def test_rejected_png_releases_staging_name_for_same_name_retry(session, tmp_path):
+    source = tmp_path / "retry.png"
+    source.write_bytes(b"not a PNG")
+    with pytest.raises(ValueError):
+        session.stage_input(source, "retry.png")
+    assert not session.workspace.path("retry.png").exists()
+    assert "retry.png" not in session._staged
+    source.write_bytes(png())
+    receipt = session.stage_input(source, "retry.png")
+    assert receipt["bytes"] > 0 and receipt["sha256"]
+    assert "retry.png" in session._staged
+
+
+@pytest.mark.skipif(os.name != "posix", reason="staging uses POSIX no-follow descriptor operations")
+def test_failed_restage_never_removes_an_existing_staged_file(session, tmp_path):
+    source = tmp_path / "original.png"
+    source.write_bytes(png())
+    original = session.stage_input(source, "original.png")
+    with pytest.raises(FileExistsError):
+        session.stage_input(source, "original.png")
+    assert session.workspace.path("original.png").read_bytes() == source.read_bytes()
+    assert original["sha256"]
 
 
 def test_place_image_preserves_exact_bytes_without_saved_source_link(session):
